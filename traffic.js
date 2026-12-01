@@ -35,22 +35,22 @@ function withClient(req, run) {
     return context.run(createHash('sha256').update(ip).digest('hex'), run);
 }
 const notices = {
-    queued: 'Your lookup is queued. Reopen this page later for the cached result.',
-    quota: 'Too many new lookups from your connection. This lookup was not queued. Retry in a minute.',
-    retry: 'The upstream lookup could not finish. Retry later.',
-    full: 'The shared server is busy. This lookup was not queued. Retry later.',
+    queued: 'We’re looking for this title. Open it again in a little while.',
+    quota: 'Please try opening this title again in a minute.',
+    retry: 'We couldn’t finish the search. Please try again later.',
+    full: 'It’s busy right now. Please try opening this title again later.',
 };
 function notice(reason) {
     increment(reason);
     return {
         streams: [
             {
-                name: reason === 'queued' ? 'Internet Archive · Queued' : 'Internet Archive · Busy',
+                name: reason === 'queued' ? 'Internet Archive · Searching' : 'Internet Archive · Try again',
                 description:
                     notices[reason] +
-                    '\nOpen GitHub for local setup to bypass the shared server queue and user quota.',
+                    '\nSelect this to see how to run the addon on your computer.',
                 externalUrl:
-                    'https://github.com/Dj-Frixz/stremio-internet-archive-addon-v2#local-installation',
+                    'https://github.com/Dj-Frixz/stremio-internet-archive-addon-v2/blob/public-traffic-controls/README.md#local-installation',
             },
         ],
         cacheMaxAge: 0,

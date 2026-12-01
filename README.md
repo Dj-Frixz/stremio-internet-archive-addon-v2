@@ -41,6 +41,6 @@ Pending duplicates return a queued notice immediately. Cold lookups rejected for
 
 ## Tests and logs
 
-Run `npm test` for deterministic tests. Set `TEST_REDIS_URL` to a dedicated scratch Redis database to also exercise two independent HTTP servers. Run `npm run autotest` for the ten original live fixtures. The preflight checks each exact Archive item; an item confirmed missing or dark is skipped. Upstream errors and missing expected streams fail the test. The tests generate real metadata traffic and do not download movies.
+Run `npm test` for deterministic tests. Set `TEST_REDIS_URL` to a dedicated scratch Redis database to also exercise two independent HTTP servers. Run `npm run autotest` for the ten original live fixtures. Each fixture records a copy selected by manually comparing uploads when the fixture was written. A pass means that copy was found among the results. Resolution, encode quality and playback are outside the assertion. The preflight checks each exact Archive item; an item confirmed missing or dark is skipped. Upstream errors and missing expected streams fail the test. The tests generate real metadata traffic and do not download movies.
 
 The server emits aggregate metrics once per minute: cache hits, misses, Archive request starts, cooldowns and each admission notice. Compare deltas between reports. For user reports, include the IMDb ID, season/episode, approximate time and the warning text or unexpected upload identifier.

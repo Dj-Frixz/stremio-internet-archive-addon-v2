@@ -54,18 +54,21 @@ for (const shared of [false, true])
                     headers: { 'x-forwarded-for': ip },
                 });
                 const body = await r.json();
-                if (body.streams[0]?.externalUrl) assert.match(r.headers.get('cache-control'), /max-age=0/);
+                if (body.streams[0]?.externalUrl) {
+                    assert.match(r.headers.get('cache-control'), /max-age=0/);
+                    assert.equal(body.streams[0].externalUrl, 'https://github.com/Dj-Frixz/stremio-internet-archive-addon-v2/blob/public-traffic-controls/README.md#local-installation');
+                }
                 return body.streams[0];
             };
             const burst = await Promise.all(
                 Array.from({ length: 100 }, (_, i) => request(i % 2 ? first : second, base, base + 'a')),
             );
-            assert(burst.every((s) => s?.name.endsWith('Queued') || s?.url));
-            assert.match((await request(second, base + '1', base + 'a')).description, /not queued.*minute/);
+            assert(burst.every((s) => s?.name.endsWith('Searching') || s?.url));
+            assert.match((await request(second, base + '1', base + 'a')).description, /again in a minute/);
             await request(first, base + '1', base + 'b');
             assert.match(
                 (await request(second, base + '2', base + 'c')).description,
-                /shared server is busy/,
+                /busy right now/,
             );
             await fs.writeFile(calls + '.release', '');
             for (let i = 0; i < 80; i++) {

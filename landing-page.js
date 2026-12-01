@@ -1,11 +1,11 @@
 const defaultConfig = {
     title: 'Internet Archive for Stremio',
-    tagline: 'Stream directly from archive.org when metadata matches IMDb.',
-    description: 'Find Archive.org video files for movies and TV episodes. Popular lookups are cached. If the shared server is busy, the stream list tells you whether your lookup was queued and when to retry.',
+    tagline: 'Watch Internet Archive videos in Stremio.',
+    description: 'Open a movie or episode in Stremio to see available streams.',
     installUrl: '/manifest.json',
     ctaLabel: 'Install Add-on',
     secondaryLabel: 'Run your own copy',
-    secondaryUrl: 'https://github.com/Dj-Frixz/stremio-internet-archive-addon-v2#local-installation',
+    secondaryUrl: 'https://github.com/Dj-Frixz/stremio-internet-archive-addon-v2/blob/public-traffic-controls/README.md#local-installation',
     accentColor: '#0ea5e9',
     backgroundColor: '#020617',
     cardColor: '#0f172a',
@@ -13,7 +13,7 @@ const defaultConfig = {
     logoUrl: '',
     logoSvg: '',
     blurbHtml: '',
-    disclaimerHtml: 'This add-on does not store or host any media. Streams link to files hosted on archive.org. Check the rights information on the item page.',
+    disclaimerHtml: '',
 };
 
 const envMap = {

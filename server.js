@@ -1,3 +1,4 @@
+const { withClient } = require("./traffic");
 const http = require("http");
 const { getRouter } = require("stremio-addon-sdk");
 
@@ -19,14 +20,14 @@ const server = http.createServer((req, res) => {
 		res.end(landingBuffer);
 		return;
 	}
-	router(req, res, () => {
+	withClient(req, () => router(req, res, () => {
 		res.statusCode = 404;
 		res.end();
-	});
+	}));
 });
 
 server.listen(port, () => {
-	console.log(`Stremio Internet Archive add-on listening on port ${port}`);
+	console.log(`Stremio Internet Archive add-on listening on port ${server.address().port}`);
 	console.log(`[cache] ${CACHE_BACKEND}`);
 });
 

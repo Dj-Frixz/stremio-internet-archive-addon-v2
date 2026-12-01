@@ -1,5 +1,6 @@
 const metrics = {
     requests: 0,
+    archiveRequests: 0, archivePauses: 0, retry: 0, queued: 0, quota: 0, full: 0,
     cacheHits: 0,
     cacheMisses: 0,
     cacheBypasses: 0,

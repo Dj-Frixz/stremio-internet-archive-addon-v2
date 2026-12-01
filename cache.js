@@ -89,4 +89,4 @@ async function cacheSet(key, value, ttlSeconds = DEFAULT_TTL) {
     }
 }
 
-module.exports = { cacheGet, cacheSet, CACHE_ENABLED, CACHE_BACKEND };
+module.exports = { getClient, cacheGet, cacheSet, CACHE_ENABLED, CACHE_BACKEND };

@@ -1,4 +1,6 @@
-const { Agent } = require('undici');
+const traffic = require('./traffic');
+const { createHash } = require('node:crypto');
+const { Agent, EnvHttpProxyAgent } = require('undici');
 const { cacheGet, cacheSet, CACHE_ENABLED } = require('./cache');
 const { schedule, deduped } = require('./request-manager');
 const { increment } = require('./metrics');
@@ -11,20 +13,23 @@ const MAX_STREAMS_SERIES = 15;
 const MAX_PRECISE_SERIES_RESULTS = 3;
 const SOURCE_LABEL = process.env.STREAM_SOURCE_LABEL || 'Archive.org';
 
-const dispatcher = new Agent({
+const Dispatcher = process.env.NODE_USE_ENV_PROXY === '1' ? EnvHttpProxyAgent : Agent;
+const dispatcher = new Dispatcher({
     keepAliveTimeout: 10_000,
     keepAliveMaxTimeout: 60_000,
     connectTimeout: 15_000,
 });
 
-const DEFAULT_STREAM_TTL = Math.max(60, parseInt(process.env.CACHE_STREAM_TTL || '1800', 10));
-const NEGATIVE_CACHE_TTL = Math.max(30, parseInt(process.env.CACHE_NEGATIVE_TTL || '120', 10));
-const STALE_AFTER_MS = Math.max(0, parseInt(process.env.CACHE_STALE_AFTER_SECONDS || '900', 10) * 1000);
+const DEFAULT_STREAM_TTL = Math.max(60, parseInt(process.env.CACHE_STREAM_TTL || '604800', 10));
+const NEGATIVE_CACHE_TTL = Math.max(30, parseInt(process.env.CACHE_NEGATIVE_TTL || '600', 10));
+const STALE_AFTER_MS = Math.max(0, parseInt(process.env.CACHE_STALE_AFTER_SECONDS || '86400', 10) * 1000);
 const CACHE_TTL_JITTER = Math.max(0, parseFloat(process.env.CACHE_TTL_JITTER || '0.2'));
-const ARCHIVE_FILES_TTL = Math.max(300, parseInt(process.env.CACHE_ARCHIVE_FILES_TTL || '21600', 10));
+const ARCHIVE_FILES_TTL = Math.max(300, parseInt(process.env.CACHE_ARCHIVE_FILES_TTL || '259200', 10));
 const ARCHIVE_FILES_EMPTY_TTL = Math.max(60, parseInt(process.env.CACHE_ARCHIVE_FILES_EMPTY_TTL || '600', 10));
 
-const refreshingKeys = new Set();
+const recent = new Map();
+const SEARCH_TTL = Number(process.env.CACHE_SEARCH_TTL || 21600);
+const META_TTL = Number(process.env.CACHE_CINEMETA_TTL || 86400);
 
 const sizeToString = (bytes) => bytes >= 1073741824
     ? `${(bytes / 1073741824).toFixed(1)}GB`
@@ -106,14 +111,23 @@ function formatStreamName(sourceTitle, qualityTag, fileMeta) {
 
 async function limitedFetchJson(url, options = {}) {
     try {
-        return await schedule(async () => {
+        const isArchive = new URL(url).hostname === 'archive.org';
+        const run = async (onHeaders) => {
             const res = await fetch(url, { dispatcher, signal: AbortSignal.timeout(20_000), ...options });
+            if (onHeaders) await onHeaders(res.status, res.headers.get("retry-after"));
             if (!res.ok) {
                 await res.body?.cancel();
-                throw new Error(`HTTP ${res.status}`);
+                throw Object.assign(new Error(`HTTP ${res.status}`), { status:res.status });
             }
             return res.json();
-        });
+        };
+        if (!isArchive) return await schedule(run);
+        try {
+            return await traffic.archiveRequest(run);
+        } catch (err) {
+            if (![429,502,503,504].includes(err.status) || !traffic.canRetry()) throw err;
+            return await traffic.archiveRequest(run);
+        }
     } catch (err) {
         increment('upstreamErrors');
         const { origin, pathname } = new URL(url);
@@ -123,17 +137,26 @@ async function limitedFetchJson(url, options = {}) {
 }
 
 async function getCinemetaMeta(type, id, host = 'v3-cinemeta.strem.io') {
-    return deduped(`cinemeta:${host}:${type}:${id}`, async () => {
+    const key = `cinemeta:${host}:${type}:${id}`;
+    return deduped(key, async () => {
+        const cached = await cacheGet(key);
+        if (cached) return cached;
         const json = await limitedFetchJson(`https://${host}/meta/${type}/${id}.json`);
+        if (json?.meta?.name) await cacheSet(key, json.meta, META_TTL);
         return json?.meta || null;
     });
 }
 
-async function searchArchive(queryKey, url) {
-    return deduped(`archive:search:${queryKey}`, async () => {
+async function searchArchive(url) {
+    const key = 'archive:search:' + createHash('sha256').update(url).digest('hex');
+    return deduped(key, async () => {
+        const cached = await cacheGet(key);
+        if (cached) return cached;
         const json = await limitedFetchJson(url);
         const hits = json?.response?.body?.hits?.hits;
-        return Array.isArray(hits) ? hits : null;
+        if (!Array.isArray(hits)) return null;
+        await cacheSet(key, hits, hits.length ? SEARCH_TTL : NEGATIVE_CACHE_TTL);
+        return hits;
     });
 }
 
@@ -180,7 +203,7 @@ async function getCachedResponse(cacheKey) {
 async function storeResponse(cacheKey, payload) {
     if (!CACHE_ENABLED) return;
     const ttl = jitter(ttlForPayload(payload));
-    await cacheSet(cacheKey, { data: payload, cachedAt: Date.now() }, ttl);
+    await traffic.commitResponse(cacheKey, { data: payload, cachedAt: Date.now() }, ttl, cacheSet);
 }
 
 function rebuildResponse(cacheKey, builder) {
@@ -192,21 +215,16 @@ function rebuildResponse(cacheKey, builder) {
     });
 }
 
-function maybeRevalidate(cacheKey, cachedAt, builder) {
-    if (!CACHE_ENABLED || !cachedAt || STALE_AFTER_MS === 0) return;
-    if (Date.now() - cachedAt < STALE_AFTER_MS) return;
-    if (refreshingKeys.has(cacheKey)) return;
-    refreshingKeys.add(cacheKey);
-    setImmediate(async () => {
-        try {
-            await rebuildResponse(cacheKey, builder);
-        } catch (err) {
-            console.warn('[cache] background refresh failed for', cacheKey, err?.message || err);
-        } finally {
-            refreshingKeys.delete(cacheKey);
-        }
-    });
-}
+// Keep only recently used positive entries. Refresh at most one per idle tick.
+if (STALE_AFTER_MS) setInterval(async () => {
+    try {
+        if (!recent.size || !(await traffic.idle())) return;
+        const oldest = [...recent].sort((a,b) => a[1]-b[1])[0];
+        if (Date.now()-oldest[1] < STALE_AFTER_MS) return;
+        recent.delete(oldest[0]);
+        await traffic.refresh(oldest[0]);
+    } catch (err) { console.warn('[refresh]', err.message); }
+}, 60000).unref();
 
 async function buildMovieStreams(imdbId, log = { test: false, query: false }) {
     const primaryFilm = await getCinemetaMeta('movie', imdbId);
@@ -237,68 +255,76 @@ async function buildMovieStreams(imdbId, log = { test: false, query: false }) {
         ...(directorSurname ? [`creator:${archivePhrase(directorSurname)}`] : []),
         ...(year ? [`year:${year}`, `date:${year}`] : []),
     ];
-    const search = (parts) => {
+    const search = (parts, popular) => {
         const query = parts.join(' AND ');
         if (log.query) console.log(query);
-        const url = `https://archive.org/services/search/beta/page_production/?user_query=${encodeURIComponent(query)}&hits_per_page=${MAX_RANKED_SEARCH_RESULTS}`;
-        return searchArchive(url, url);
+        const url = `https://archive.org/services/search/beta/page_production/?user_query=${encodeURIComponent(query)}&hits_per_page=${MAX_RANKED_SEARCH_RESULTS}${popular ? "&sort=week:desc" : ""}`;
+        return searchArchive(url);
     };
-    const [qualified, broad] = qualifiers.length
-        ? await Promise.all([search([`(${qualifiers.join(' OR ')})`, ...queryParts]), search(queryParts)])
-        : [[], await search(queryParts)];
-    const results = rankArchiveItems([...(qualified || []), ...(broad || [])], title, true)
-        .slice(0, MAX_MOVIE_CANDIDATES);
+    const first = qualifiers.length ? [`(${qualifiers.join(' OR ')})`, ...queryParts] : queryParts;
+    const seen = new Set();
     const streams = [];
-    let complete = qualified !== null && broad !== null;
-    for (const { item: res } of results) {
-        const identifier = res.fields.identifier;
-        const files = await getArchiveFiles(identifier);
-        if (files === null) {
-            complete = false;
-            continue;
+    let complete = true;
+    let exactEditions = 0;
+    for (const popular of [true, false]) {
+        const hits = await search(popular ? first : queryParts, popular);
+        if (!hits) { complete = false; break; }
+        const budget = popular ? 6 : MAX_MOVIE_CANDIDATES - seen.size;
+        const results = rankArchiveItems(hits, title, true)
+            .filter(({item}) => !seen.has(item.fields.identifier)).slice(0, budget);
+        for (const {item: res, score} of results) {
+            seen.add(res.fields.identifier);
+            const identifier = res.fields.identifier;
+            const files = await getArchiveFiles(identifier);
+            if (files === null) {
+                complete = false;
+                continue;
+            }
+            const subtitles = files
+                .filter((f) => ACCEPTED_SUBTITLES.includes(f.name.slice(-3).toLowerCase()))
+                .map((f) => ({ id: f.name, url: `https://archive.org/download/${identifier}/${f.name}`, lang: 'en' }));
+            const videoFiles = files.filter((f) => ACCEPTED_FILE_TYPES.includes(f.name.slice(-3).toLowerCase()) && f.length > runtimeSeconds * 0.7);
+            if (videoFiles.length === 0) {
+                continue;
+            }
+            if (score === 3) exactEditions++;
+            const quality = (res.fields.title + videoFiles[0].name + (res.fields.description || ''))
+                .match(/(?:dvd|blu-?ray|bd|hd|web|nd-?rip)-?(?:rip|dl)?|remux/i)?.[0] || '';
+            streams.push(
+                ...videoFiles.map((f) => {
+                    const extension = (f.name.split('.').pop() || '').toLowerCase();
+                    const isWebReady = extension === 'mp4';
+                    const sizeBytes = parseInt(f.size, 10) || 0;
+                    const releaseSlug = buildReleaseSlug({
+                        title: res.fields.title || film.name,
+                        year,
+                        quality,
+                        resolution: f.height || undefined,
+                        codec: f.format || f.source || undefined,
+                        extension,
+                    });
+                    const sourceInfo = f.source ? ` (${f.source})` : '';
+                    const detailLines = [
+                        res.fields.title,
+                        f.name !== releaseSlug ? `Source file: ${f.name}` : '',
+                        `🎬 ${extension || 'file'}${sourceInfo}`,
+                        `🕥 ${(f.length / 60).toFixed(0)} min   💾 ${sizeToString(sizeBytes)}`,
+                    ].filter(Boolean);
+                    return {
+                        url: `https://archive.org/download/${identifier}/${f.name}`,
+                        name: formatStreamName(res.fields.title || film.name, quality, f),
+                        description: [releaseSlug, ...detailLines].join('\n'),
+                        subtitles,
+                        behaviorHints: {
+                            notWebReady: !isWebReady,
+                            videoSize: sizeBytes,
+                            filename: releaseSlug,
+                        },
+                    };
+                })
+            );
         }
-        const subtitles = files
-            .filter((f) => ACCEPTED_SUBTITLES.includes(f.name.slice(-3).toLowerCase()))
-            .map((f) => ({ id: f.name, url: `https://archive.org/download/${identifier}/${f.name}`, lang: 'en' }));
-        const videoFiles = files.filter((f) => ACCEPTED_FILE_TYPES.includes(f.name.slice(-3).toLowerCase()) && f.length > runtimeSeconds * 0.7);
-        if (videoFiles.length === 0) {
-            continue;
-        }
-        const quality = (res.fields.title + videoFiles[0].name + (res.fields.description || ''))
-            .match(/(?:dvd|blu-?ray|bd|hd|web|nd-?rip)-?(?:rip|dl)?|remux/i)?.[0] || '';
-        streams.push(
-            ...videoFiles.map((f) => {
-                const extension = (f.name.split('.').pop() || '').toLowerCase();
-                const isWebReady = extension === 'mp4';
-                const sizeBytes = parseInt(f.size, 10) || 0;
-                const releaseSlug = buildReleaseSlug({
-                    title: res.fields.title || film.name,
-                    year,
-                    quality,
-                    resolution: f.height || undefined,
-                    codec: f.format || f.source || undefined,
-                    extension,
-                });
-                const sourceInfo = f.source ? ` (${f.source})` : '';
-                const detailLines = [
-                    res.fields.title,
-                    f.name !== releaseSlug ? `Source file: ${f.name}` : '',
-                    `🎬 ${extension || 'file'}${sourceInfo}`,
-                    `🕥 ${(f.length / 60).toFixed(0)} min   💾 ${sizeToString(sizeBytes)}`,
-                ].filter(Boolean);
-                return {
-                    url: `https://archive.org/download/${identifier}/${f.name}`,
-                    name: formatStreamName(res.fields.title || film.name, quality, f),
-                    description: [releaseSlug, ...detailLines].join('\n'),
-                    subtitles,
-                    behaviorHints: {
-                        notWebReady: !isWebReady,
-                        videoSize: sizeBytes,
-                        filename: releaseSlug,
-                    },
-                };
-            })
-        );
+        if (!complete || exactEditions >= 3) break;
     }
     if (log.test) {
         const identifier = streams?.[0]?.url?.split('/')?.[4] || '';
@@ -338,20 +364,29 @@ async function buildSeriesStreams(id, log = { test: false, query: false }) {
         queryParts[0] = mmyyyy ? `title:(${series.name.toLowerCase()} ${mmyyyy[1]} ${mmyyyy[2]})` : queryParts[0];
         queryParts.pop();
     }
+    const hint = await cacheGet(`episode:hint:${id}`);
+    if (hint) {
+        const found = await collectEpisodeStreams([hint], series, season, ep, epName, episodePart, imdbId);
+        if (found.streams.length) return found;
+    }
+    const seenItems = new Set();
     const search = async (limit, rank = false) => {
         const query = queryParts.join(' AND ');
         if (log.query) console.log(query);
-        const url = `https://archive.org/services/search/beta/page_production/?user_query=${encodeURIComponent(query)}&hits_per_page=${limit}`;
-        const results = await searchArchive(`series:${url}`, url);
+        const url = `https://archive.org/services/search/beta/page_production/?user_query=${encodeURIComponent(query)}&hits_per_page=${limit}${rank ? "" : "&sort=week:desc"}`;
+        const results = await searchArchive(url);
         if (results === null) return { streams: [], complete: false };
         const candidates = rank
             ? rankArchiveItems(results, series.name).filter(({ score }) => score > 0)
                 .slice(0, MAX_STREAMS_SERIES).map(({ item }) => item)
             : results;
-        return collectEpisodeStreams(candidates, series, season, ep, epName, episodePart);
+        const fresh = candidates.filter(item => !seenItems.has(item.fields.identifier))
+            .slice(0, MAX_STREAMS_SERIES - seenItems.size);
+        for (const item of fresh) seenItems.add(item.fields.identifier);
+        return collectEpisodeStreams(fresh, series, season, ep, epName, episodePart, imdbId);
     };
     let response = await search(MAX_PRECISE_SERIES_RESULTS);
-    if (response.complete && Number(season) > 0 && (series.genres || []).includes('Animation')) {
+    if (response.complete && response.streams.length < 3 && Number(season) > 0 && (series.genres || []).includes('Animation')) {
         const year = parseInt(series.year, 10);
         const matchingYear = year ? ` OR year:${year} OR date:${year}` : '';
         queryParts[0] = `title:${archivePhrase(series.name)} AND (title:"animated series"${matchingYear})`;
@@ -372,7 +407,7 @@ async function buildSeriesStreams(id, log = { test: false, query: false }) {
     return response;
 }
 
-async function collectEpisodeStreams(results, series, season, ep, epName, episodePart) {
+async function collectEpisodeStreams(results, series, season, ep, epName, episodePart, imdbId) {
     const seasonNumber = parseInt(season, 10) || undefined;
     const episodeNumber = parseInt(ep, 10) || undefined;
     const episodeWords = titleWords(epName);
@@ -410,6 +445,7 @@ async function collectEpisodeStreams(results, series, season, ep, epName, episod
         if (videoFiles.length === 0) {
             continue;
         }
+        await indexSiblings(imdbId, series, files, res.fields);
         const quality = (res.fields.title + videoFiles[0].name + (res.fields.description || ''))
             .match(/(?:dvd|blu-?ray|bd|hd|web|nd-?rip)-?(?:rip|dl)?|remux/i)?.[0] || '';
         streams.push(
@@ -451,28 +487,69 @@ async function collectEpisodeStreams(results, series, season, ep, epName, episod
     return { streams, complete };
 }
 
-async function fetchStreams(cacheKey, builder) {
+// Explicit SxxExx wins. For unnumbered files require a unique full episode title.
+async function indexSiblings(id, series, files, fields) {
+    if (!CACHE_ENABLED) return;
+    const key = `episode:index:v1:${id}:${fields.identifier}`;
+    await deduped(key, async () => {
+        if (await cacheGet(key)) return;
+        const episodes = new Map(), titles = new Map();
+        for (const e of series.videos || []) {
+            const code = `${e.season}:${e.episode}`;
+            episodes.set(code,e);
+            const title = titleWords(e.name || e.title);
+            if (title) titles.set(title,titles.has(title) ? null : code);
+        }
+        const codes = new Set();
+        for (const {name} of files) {
+            if (!ACCEPTED_FILE_TYPES.includes(name.split('.').pop().toLowerCase())) continue;
+            const base = name.split('/').pop().replace(/\.[^.]+$/, '');
+            const numbers = base.match(/\bs(\d{1,2})e(\d{1,3})(?!\d)/i);
+            const title = titleWords(base.replace(/^ep\d+\s*[-.]\s*/i,''));
+            const code = numbers ? `${+numbers[1]}:${+numbers[2]}` : titles.get(title);
+            if (episodes.has(code)) codes.add(code);
+        }
+        const hint = { fields: {identifier:fields.identifier, title:fields.title} };
+        const pending = [...codes];
+        for (let i = 0; i < pending.length; i += 32) {
+            await Promise.all(pending.slice(i,i+32).map(code =>
+                cacheSet(`episode:hint:${id}:${code}`,hint,ARCHIVE_FILES_TTL)));
+        }
+        await cacheSet(key,true,ARCHIVE_FILES_TTL);
+    });
+}
+
+async function buildKey(key, log) {
+    const [,type,...id] = key.split(':');
+    const builder = type === 'movie' ? buildMovieStreams : buildSeriesStreams;
+    return rebuildResponse(key, () => builder(id.join(':'),log));
+}
+traffic.configure(buildKey);
+
+async function fetchStreams(cacheKey, log) {
     increment('requests');
-    if (!CACHE_ENABLED) {
-        increment('cacheBypasses');
-        return rebuildResponse(cacheKey, builder);
-    }
     const cached = await getCachedResponse(cacheKey);
     if (cached) {
         increment('cacheHits');
-        maybeRevalidate(cacheKey, cached.cachedAt, builder);
+        if (cached.data.streams?.length && cached.cachedAt) {
+            recent.delete(cacheKey);
+            recent.set(cacheKey,cached.cachedAt);
+            if (recent.size > 256) recent.delete(recent.keys().next().value);
+        }
         return cached.data;
     }
-    increment('cacheMisses');
-    return rebuildResponse(cacheKey, builder);
+    increment(CACHE_ENABLED ? 'cacheMisses' : 'cacheBypasses');
+    return log ? buildKey(cacheKey, log) : traffic.lookup(cacheKey, getCachedResponse);
 }
 
 function fetchMovieStreams(id, log) {
-    return fetchStreams(`streams:movie:${id}`, () => buildMovieStreams(id, log));
+    if (!/^tt\d{1,12}$/.test(id)) return Promise.resolve({streams:[]});
+    return fetchStreams(`streams:movie:${id}`, log);
 }
 
 function fetchSeriesStreams(id, log) {
-    return fetchStreams(`streams:series:${id}`, () => buildSeriesStreams(id, log));
+    if (!/^tt\d{1,12}:\d{1,3}:\d{1,5}$/.test(id)) return Promise.resolve({streams:[]});
+    return fetchStreams(`streams:series:${id}`, log);
 }
 
 module.exports = { fetchMovieStreams, fetchSeriesStreams };

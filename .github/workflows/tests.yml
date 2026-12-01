@@ -4,17 +4,24 @@ on:
   pull_request:
     branches: [ "dev" ]
   push:
-    branches: [ "dev" ]
+    branches: [ "dev", "public-traffic-controls" ]
 
 jobs:
   dev-branch-tests:
     name: Dev Branch Tests
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+    env:
+      TEST_REDIS_URL: redis://localhost:6379/15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           cache: 'npm'
+          node-version: '24'
       - name: Install dependencies
         run: npm ci
       - name: Run cache and fallback tests

@@ -5,6 +5,8 @@ process.env.CACHE_ENABLED = 'true';
 delete process.env.CACHE_REDIS_URL;
 process.env.CACHE_STALE_AFTER_SECONDS = '0';
 process.env.UPSTREAM_CONCURRENCY = '1';
+process.env.ARCHIVE_INTERVAL_MS = '2';
+process.env.ARCHIVE_BACKOFF_MS = '10';
 
 const addon = require('../addon');
 
@@ -91,6 +93,7 @@ test('matches the correct part when an upload uses continuous episode numbering'
 test('retries a failed Archive request and caches a successful empty response', { timeout: 3000 }, async t => {
     let searches = 0;
     const fetch = stubUpstream(t, {
+        meta: { ...movie, name: "Retry Movie" },
         search: () => {
             searches += 1;
             return searches === 1 ? new Response(null, { status: 429 }) : searchResults();
@@ -101,6 +104,19 @@ test('retries a failed Archive request and caches a successful empty response', 
     assert.deepEqual(await lookup(), { streams: [] });
     assert.deepEqual(await lookup(), { streams: [] });
     assert.deepEqual(await lookup(), { streams: [] });
-    assert.equal(searches, 4);
-    assert.equal(fetch.mock.callCount(), 6);
+    assert.equal(searches, 3);
+    assert.equal(fetch.mock.callCount(), 4);
+});
+
+test('opening a numbered sibling reuses the series metadata and matched upload',async t => {
+    const fetch = stubUpstream(t,{
+        meta:{...series,name:'Sibling Series',videos:[episode,{season:1,episode:2,name:'Second'}]},
+        search:() => searchResults('sibling-season-1'),
+        files:() => Response.json({result:[video,{...video,name:'S01E02.Second.mp4'}]}),
+    });
+    await addon.get('stream','series','tt9000050:1:1');
+    const before = fetch.mock.callCount();
+    const result = await addon.get('stream','series','tt9000050:1:2');
+    assert.match(result.streams[0].url,/S01E02/);
+    assert.equal(fetch.mock.callCount(),before);
 });

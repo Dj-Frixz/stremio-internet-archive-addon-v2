@@ -14,7 +14,7 @@ const series = { name: 'Example Series', year: '1985', videos: [episode] };
 const video = { name: 'S01E01.Pilot.mp4', length: 4800, size: '500000000' };
 
 function searchResults(...identifiers) {
-    const hits = identifiers.map(identifier => ({ fields: { identifier, title: 'Example' } }));
+    const hits = identifiers.map(identifier => ({ fields: { identifier, title: 'Example Series' } }));
     return Response.json({ response: { body: { hits: { hits } } } });
 }
 
@@ -44,7 +44,7 @@ test('coalesces concurrent lookups and caches the stream result', { timeout: 300
     assert.match(result.streams[0].url, /\/cached-movie\//);
     assert.deepEqual(duplicate, result);
     assert.deepEqual(await lookup(), result);
-    assert.equal(fetch.mock.callCount(), 3);
+    assert.equal(fetch.mock.callCount(), 4);
 });
 
 test('uses broader episode search when narrow results have no matching file', { timeout: 3000 }, async t => {
@@ -68,6 +68,26 @@ test('uses broader episode search when narrow results have no matching file', { 
     assert.match(queries[1], /title:\("example\*series" OR \*example\*series\*\)/);
 });
 
+test('matches the correct part when an upload uses continuous episode numbering', { timeout: 3000 }, async t => {
+    stubUpstream(t, {
+        meta: {
+            ...series,
+            genres: ['Animation'],
+            videos: [{ ...episode, name: 'The Pilot (Part 2)' }],
+        },
+        search: url => url.searchParams.get('user_query').includes('animated series')
+            ? searchResults('complete-series') : searchResults(),
+        files: () => Response.json({ result: [
+            { ...video, name: 'EP62 - The Pilot.mp4' },
+            { ...video, name: 'EP63 - The Pilot Pt. 2.mp4' },
+        ] }),
+    });
+    const { streams } = await addon.get('stream', 'series', 'tt9000040:1:1');
+    assert.deepEqual(streams.map(stream => stream.url), [
+        'https://archive.org/download/complete-series/EP63 - The Pilot Pt. 2.mp4',
+    ]);
+});
+
 test('retries a failed Archive request and caches a successful empty response', { timeout: 3000 }, async t => {
     let searches = 0;
     const fetch = stubUpstream(t, {
@@ -81,6 +101,6 @@ test('retries a failed Archive request and caches a successful empty response', 
     assert.deepEqual(await lookup(), { streams: [] });
     assert.deepEqual(await lookup(), { streams: [] });
     assert.deepEqual(await lookup(), { streams: [] });
-    assert.equal(searches, 2);
-    assert.equal(fetch.mock.callCount(), 4);
+    assert.equal(searches, 4);
+    assert.equal(fetch.mock.callCount(), 6);
 });

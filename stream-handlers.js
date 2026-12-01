@@ -5,7 +5,8 @@ const { increment } = require('./metrics');
 
 const ACCEPTED_FILE_TYPES = ['avi', 'mp4', 'mkv', 'wmv', 'mov', 'm4v'];
 const ACCEPTED_SUBTITLES = ['srt', 'vtt', 'ass'];
-const MAX_STREAMS = 5;
+const MAX_MOVIE_CANDIDATES = 12;
+const MAX_RANKED_SEARCH_RESULTS = 25;
 const MAX_STREAMS_SERIES = 15;
 const MAX_PRECISE_SERIES_RESULTS = 3;
 const SOURCE_LABEL = process.env.STREAM_SOURCE_LABEL || 'Archive.org';
@@ -34,6 +35,32 @@ const slugifyToken = (value = '') => value
     .replace(/[^A-Za-z0-9]+/g, '.')
     .replace(/\.+/g, '.')
     .replace(/^\.+|\.+$/g, '');
+
+const titleWords = (value = '') => value.toLowerCase().normalize('NFD')
+    .replace(/\p{M}/gu, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const withoutArticle = (value) => value.replace(/^the /, '');
+const archivePhrase = (value) => `"${value.toLowerCase().replace(/["\\]/g, ' ').trim()}"`;
+const partPattern = /\b(?:part|pt\.?)\s*([1-9]\d*|[IVX]+)\b/i;
+const partNumber = (part) => ({ I: '1', II: '2', III: '3', IV: '4', V: '5' })[part] || part;
+
+function rankArchiveItems(items, title, movie = false) {
+    const wanted = withoutArticle(titleWords(title));
+    const unique = new Map();
+    for (const item of items) {
+        const { identifier, title: itemTitle } = item.fields;
+        if (unique.has(identifier)) continue;
+        const variants = String(itemTitle || '').split('/').map(part => withoutArticle(titleWords(part)));
+        const score = Math.max(...variants.map(variant => {
+            if (variant === wanted) return 3;
+            if (!variant.startsWith(`${wanted} `)) return 0;
+            const suffix = variant.slice(wanted.length + 1);
+            if (movie && /\b(?:vhs|dvd|blu ray|uncut|widescreen|full screen|restored|remaster(?:ed)?)\b/.test(suffix)) return 2;
+            return 1;
+        }));
+        unique.set(identifier, { item, score });
+    }
+    return [...unique.values()].sort((a, b) => b.score - a.score);
+}
 
 const buildReleaseSlug = ({
     title,
@@ -190,7 +217,7 @@ async function buildMovieStreams(imdbId, log = { test: false, query: false }) {
     if (!film?.name) {
         return { streams: [], complete: false };
     }
-    const title = film.name.toLowerCase().replace(/^the /i, '');
+    const title = withoutArticle(film.name.toLowerCase());
     const runtimeMinutes = parseInt(film.runtime, 10) || parseInt(fallbackFilm?.runtime, 10) || 0;
     const runtimeSeconds = runtimeMinutes * 60;
     if (!runtimeSeconds) {
@@ -201,19 +228,29 @@ async function buildMovieStreams(imdbId, log = { test: false, query: false }) {
         || parseInt(fallbackFilm?.year || fallbackFilm?.releaseInfo, 10)
         || 0;
     const queryParts = [
-        `(${directorSurname} OR ${year} OR ${year - 1} OR ${year + 1})`,
-        `title:(${title})`,
-        '-title:trailer',
+        `title:${archivePhrase(title)}`,
+        '-title:(trailer OR review OR deleted scenes OR gameplay)',
         'mediatype:movies',
         'item_size:["300000000" TO "100000000000"]',
     ];
-    if (log.query) console.log(queryParts.join(' AND '));
-    const iaUrl = `https://archive.org/services/search/beta/page_production/?user_query=${encodeURIComponent(queryParts.join(' AND '))}&sort=week:desc&hits_per_page=${MAX_STREAMS}`;
-    const results = await searchArchive(`movie:${imdbId}`, iaUrl);
-    if (results === null) return { streams: [], complete: false };
+    const qualifiers = [
+        ...(directorSurname ? [`creator:${archivePhrase(directorSurname)}`] : []),
+        ...(year ? [`year:${year}`, `date:${year}`] : []),
+    ];
+    const search = (parts) => {
+        const query = parts.join(' AND ');
+        if (log.query) console.log(query);
+        const url = `https://archive.org/services/search/beta/page_production/?user_query=${encodeURIComponent(query)}&hits_per_page=${MAX_RANKED_SEARCH_RESULTS}`;
+        return searchArchive(url, url);
+    };
+    const [qualified, broad] = qualifiers.length
+        ? await Promise.all([search([`(${qualifiers.join(' OR ')})`, ...queryParts]), search(queryParts)])
+        : [[], await search(queryParts)];
+    const results = rankArchiveItems([...(qualified || []), ...(broad || [])], title, true)
+        .slice(0, MAX_MOVIE_CANDIDATES);
     const streams = [];
-    let complete = true;
-    for (const res of results) {
+    let complete = qualified !== null && broad !== null;
+    for (const { item: res } of results) {
         const identifier = res.fields.identifier;
         const files = await getArchiveFiles(identifier);
         if (files === null) {
@@ -281,9 +318,11 @@ async function buildSeriesStreams(id, log = { test: false, query: false }) {
     if (!episode) {
         return { streams: [], complete: true };
     }
-    const epName = (episode.name || episode.title)
+    const episodeTitle = episode.name || episode.title || '';
+    const episodePart = partNumber(episodeTitle.match(partPattern)?.[1].toUpperCase());
+    const epName = episodeTitle
         .replace(/^the /i, '')
-        .replace(/\W*part\W*[0-9IVX]+\W*/i, ' ')
+        .replace(partPattern, '')
         .replace(/\(.*\)/g, '')
         .trim();
     const broadTitle = `title:("${sMatchName}" OR *${sMatchName}*)`;
@@ -299,15 +338,29 @@ async function buildSeriesStreams(id, log = { test: false, query: false }) {
         queryParts[0] = mmyyyy ? `title:(${series.name.toLowerCase()} ${mmyyyy[1]} ${mmyyyy[2]})` : queryParts[0];
         queryParts.pop();
     }
-    const search = async (limit) => {
+    const search = async (limit, rank = false) => {
         const query = queryParts.join(' AND ');
         if (log.query) console.log(query);
         const url = `https://archive.org/services/search/beta/page_production/?user_query=${encodeURIComponent(query)}&hits_per_page=${limit}`;
         const results = await searchArchive(`series:${url}`, url);
         if (results === null) return { streams: [], complete: false };
-        return collectEpisodeStreams(results, series, season, ep, epName);
+        const candidates = rank
+            ? rankArchiveItems(results, series.name).filter(({ score }) => score > 0)
+                .slice(0, MAX_STREAMS_SERIES).map(({ item }) => item)
+            : results;
+        return collectEpisodeStreams(candidates, series, season, ep, epName, episodePart);
     };
     let response = await search(MAX_PRECISE_SERIES_RESULTS);
+    if (response.complete && Number(season) > 0 && (series.genres || []).includes('Animation')) {
+        const year = parseInt(series.year, 10);
+        const matchingYear = year ? ` OR year:${year} OR date:${year}` : '';
+        queryParts[0] = `title:${archivePhrase(series.name)} AND (title:"animated series"${matchingYear})`;
+        const animation = await search(MAX_RANKED_SEARCH_RESULTS, true);
+        response = {
+            streams: [...new Map([...response.streams, ...animation.streams].map(stream => [stream.url, stream])).values()],
+            complete: animation.complete,
+        };
+    }
     if (response.complete && response.streams.length === 0) {
         queryParts[0] = broadTitle;
         response = await search(MAX_STREAMS_SERIES);
@@ -319,10 +372,16 @@ async function buildSeriesStreams(id, log = { test: false, query: false }) {
     return response;
 }
 
-async function collectEpisodeStreams(results, series, season, ep, epName) {
+async function collectEpisodeStreams(results, series, season, ep, epName, episodePart) {
     const seasonNumber = parseInt(season, 10) || undefined;
     const episodeNumber = parseInt(ep, 10) || undefined;
-    const epNameRegex = new RegExp('.*' + epName.replace(/[^a-z0-9]/gi, '.*') + '.*', 'i');
+    const episodeWords = titleWords(epName);
+    const matchesTitle = (name) => {
+        if (!episodeWords || !titleWords(name.replace(partPattern, '')).includes(episodeWords)) return false;
+        const filePart = name.match(partPattern)?.[1].toUpperCase();
+        if (!episodePart) return true;
+        return partNumber(filePart || '1') === episodePart;
+    };
     const streams = [];
     let complete = true;
     for (const res of results) {
@@ -341,10 +400,10 @@ async function collectEpisodeStreams(results, series, season, ep, epName) {
             continue;
         }
         const subtitles = files
-            .filter((f) => ACCEPTED_SUBTITLES.includes(f.name.slice(-3).toLowerCase()) && (f.name.match(regex) || f.name.match(epNameRegex)))
+            .filter((f) => ACCEPTED_SUBTITLES.includes(f.name.slice(-3).toLowerCase()) && (regex.test(f.name) || matchesTitle(f.name)))
             .map((f) => ({ id: f.name, url: `https://archive.org/download/${identifier}/${f.name}`, lang: 'en' }));
         const videoFiles = files.filter((f) =>
-            (f.name.match(regex) || f.name.match(epNameRegex))
+            (regex.test(f.name) || matchesTitle(f.name))
             && ACCEPTED_FILE_TYPES.includes(f.name.slice(-3).toLowerCase())
             && f.name.slice(-7, -3) !== '.ia.'
         );

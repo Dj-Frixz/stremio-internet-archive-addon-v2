@@ -7,7 +7,7 @@ const manifestDescription = process.env.MANIFEST_DESCRIPTION || pkg.description;
 const manifestLogo = process.env.MANIFEST_LOGO || process.env.LANDING_LOGO || '';
 
 const builder = new addonBuilder({
-    id: 'org.stremio.internet-archive',
+    id: 'org.stremio.archivio',
     version: pkg.version,
     name: manifestName,
     description: manifestDescription,

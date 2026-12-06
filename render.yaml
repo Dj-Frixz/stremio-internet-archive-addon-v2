@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: stremio-internet-archive
+    runtime: docker
+    plan: free
+    branch: public-traffic-controls
+    healthCheckPath: /manifest.json
+    envVars:
+      - key: TRUST_PROXY_HOPS
+        value: "1"
+      - key: CACHE_REDIS_URL
+        fromService:
+          type: keyvalue
+          name: stremio-archive-cache
+          property: connectionString
+  - type: keyvalue
+    name: stremio-archive-cache
+    plan: free
+    ipAllowList: []
+    maxmemoryPolicy: noeviction

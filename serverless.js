@@ -1,3 +1,4 @@
+const { withClient } = require("./traffic");
 const { getRouter } = require("stremio-addon-sdk");
 const addonInterface = require("./addon");
 const { renderLandingPage } = require("./landing-page");
@@ -15,8 +16,8 @@ module.exports = function(req, res) {
         res.end(landingBuffer);
         return;
     }
-    router(req, res, function() {
+    withClient(req, () => router(req, res, function() {
         res.statusCode = 404;
         res.end();
-    });
+    }));
 }

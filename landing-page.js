@@ -1,11 +1,11 @@
 const defaultConfig = {
     title: 'Internet Archive for Stremio',
-    tagline: 'Stream directly from archive.org when metadata matches IMDB.',
-    description: 'This add-on looks up Internet Archive entries every time you request a movie or TV episode in Stremio, filters the playable files, and feeds the best direct links back into your player.',
+    tagline: 'Watch Internet Archive videos in Stremio.',
+    description: 'Open a movie or episode in Stremio to see available streams.',
     installUrl: '/manifest.json',
     ctaLabel: 'Install Add-on',
-    secondaryLabel: 'View Source',
-    secondaryUrl: 'https://github.com/funkypenguin/stremio-internet-archive-addon',
+    secondaryLabel: 'Run your own copy',
+    secondaryUrl: 'https://github.com/Dj-Frixz/stremio-internet-archive-addon-v2/blob/public-traffic-controls/README.md#local-installation',
     accentColor: '#0ea5e9',
     backgroundColor: '#020617',
     cardColor: '#0f172a',
@@ -13,7 +13,7 @@ const defaultConfig = {
     logoUrl: '',
     logoSvg: '',
     blurbHtml: '',
-    disclaimerHtml: 'This add-on does not store or host any media. It simply surfaces public domain content already hosted on archive.org.',
+    disclaimerHtml: '',
 };
 
 const envMap = {
@@ -57,9 +57,6 @@ function renderLandingPage(overrides = {}) {
     const secondaryLink = cfg.secondaryUrl && cfg.secondaryLabel
         ? `<a class="secondary-link" href="${escapeHtml(cfg.secondaryUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(cfg.secondaryLabel)}</a>`
         : '';
-    const encodedInstall = encodeURIComponent(cfg.installUrl);
-    const desktopInstall = `stremio://addon-install?addon=${encodedInstall}`;
-    const webInstall = `https://web.stremio.com/#/addons/subscribe?addon=${encodedInstall}`;
     const inlineSvg = cfg.logoSvg && isInlineSvg(cfg.logoSvg)
         ? cfg.logoSvg
         : cfg.logoUrl && isInlineSvg(cfg.logoUrl)
@@ -264,8 +261,8 @@ h1 {
         ${blurb}
         ${disclaimer}
         <div class="cta-grid">
-            <button type="button" class="cta primary" data-url="${escapeHtml(desktopInstall)}" data-target="self">Install in Stremio</button>
-            <button type="button" class="cta secondary-btn" data-url="${escapeHtml(webInstall)}" data-target="blank">Open in Stremio Web</button>
+            <button type="button" class="cta primary" data-target="self">Install in Stremio</button>
+            <button type="button" class="cta secondary-btn" data-target="blank">Open in Stremio Web</button>
             <button type="button" class="cta ghost" id="copy-manifest" data-manifest="${escapeHtml(cfg.installUrl)}">Copy Manifest URL</button>
         </div>
         <div class="copy-flash" id="copy-flash" hidden>Copied to clipboard.</div>
@@ -273,7 +270,12 @@ h1 {
     </main>
     <script>
     (function(){
-        document.querySelectorAll('.cta[data-url]').forEach(btn => {
+        const copy = document.getElementById('copy-manifest');
+        const manifest = new URL(copy.dataset.manifest, window.location.href);
+        copy.dataset.manifest = manifest.href;
+        document.querySelector('[data-target="self"]').dataset.url = 'stremio://' + manifest.host + manifest.pathname + manifest.search;
+        document.querySelector('[data-target="blank"]').dataset.url = 'https://web.stremio.com/#/addons?addon=' + encodeURIComponent(manifest.href);
+        document.querySelectorAll('.cta[data-target]').forEach(btn => {
             btn.addEventListener('click', () => {
                 const url = btn.dataset.url;
                 const target = btn.dataset.target;

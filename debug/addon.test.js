@@ -49,6 +49,25 @@ test('coalesces concurrent lookups and caches the stream result', { timeout: 300
     assert.equal(fetch.mock.callCount(), 4);
 });
 
+test('labels streams and subtitle files with their language', { timeout: 3000 }, async t => {
+    stubUpstream(t, {
+        meta: { ...movie, name: 'Labelled Movie' },
+        search: () => Response.json({ response: { body: { hits: { hits: [
+            { fields: { identifier: 'no-language', title: 'Labelled Movie' } },
+            { fields: { identifier: 'german', title: 'Labelled Movie', language: ['ger'] } },
+            { fields: { identifier: 'dubbed', title: 'Labelled Movie (1985) Spanish Dubbed', language: ['eng'] } },
+        ] } } } }),
+        files: identifier => Response.json({ result: [video, ...(identifier === 'german' ? [{ name: 'movie.fr.srt' }, { name: 'movie.srt' }] : [])] }),
+    });
+    const { streams } = await addon.get('stream', 'movie', 'tt9000020');
+    const labels = Object.fromEntries(streams.map(stream => [stream.url.split('/')[4], stream.name.split(' • ')[0]]));
+    assert.deepEqual(labels, { german: '🔊 German', dubbed: '🔊 Spanish', 'no-language': '🔊 Language not stated' });
+    assert.match(streams.at(-1).url, /\/no-language\//);
+    const german = streams.find(stream => stream.url.includes('/german/'));
+    assert.deepEqual(german.subtitles.map(subtitle => subtitle.lang), ['fre', 'Language not stated']);
+    assert.ok(streams.every(stream => !('language' in stream)));
+});
+
 test('uses broader episode search when narrow results have no matching file', { timeout: 3000 }, async t => {
     const queries = [];
     stubUpstream(t, {

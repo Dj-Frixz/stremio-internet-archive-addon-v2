@@ -4,6 +4,7 @@ const { Agent, EnvHttpProxyAgent } = require('undici');
 const { cacheGet, cacheSet, CACHE_ENABLED } = require('./cache');
 const { schedule, deduped } = require('./request-manager');
 const { increment } = require('./metrics');
+const { languagesOf, subtitleLanguage, labelled } = require('./language');
 
 const ACCEPTED_FILE_TYPES = ['avi', 'mp4', 'mkv', 'wmv', 'mov', 'm4v'];
 const ACCEPTED_SUBTITLES = ['srt', 'vtt', 'ass'];
@@ -209,7 +210,7 @@ async function storeResponse(cacheKey, payload) {
 function rebuildResponse(cacheKey, builder) {
     return deduped(`build:${cacheKey}`, async () => {
         const { streams, complete } = await builder();
-        const response = { streams };
+        const response = { streams: labelled(streams) };
         if (complete) await storeResponse(cacheKey, response);
         return response;
     });
@@ -275,6 +276,7 @@ async function buildMovieStreams(imdbId, log = { test: false, query: false }) {
         for (const {item: res, score} of results) {
             seen.add(res.fields.identifier);
             const identifier = res.fields.identifier;
+            const language = languagesOf(res.fields, film.name);
             const files = await getArchiveFiles(identifier);
             if (files === null) {
                 complete = false;
@@ -282,7 +284,7 @@ async function buildMovieStreams(imdbId, log = { test: false, query: false }) {
             }
             const subtitles = files
                 .filter((f) => ACCEPTED_SUBTITLES.includes(f.name.slice(-3).toLowerCase()))
-                .map((f) => ({ id: f.name, url: `https://archive.org/download/${identifier}/${f.name}`, lang: 'en' }));
+                .map((f) => ({ id: f.name, url: `https://archive.org/download/${identifier}/${f.name}`, lang: subtitleLanguage(f.name, language.audio) }));
             const videoFiles = files.filter((f) => ACCEPTED_FILE_TYPES.includes(f.name.slice(-3).toLowerCase()) && f.length > runtimeSeconds * 0.7);
             if (videoFiles.length === 0) {
                 continue;
@@ -315,6 +317,7 @@ async function buildMovieStreams(imdbId, log = { test: false, query: false }) {
                         name: formatStreamName(res.fields.title || film.name, quality, f),
                         description: [releaseSlug, ...detailLines].join('\n'),
                         subtitles,
+                        language,
                         behaviorHints: {
                             notWebReady: !isWebReady,
                             videoSize: sizeBytes,
@@ -429,6 +432,7 @@ async function collectEpisodeStreams(results, series, season, ep, epName, episod
         } else {
             regex = new RegExp(`s(?:eason)?\\D?0*${season}\\D*(?:ep?|episode)\\D?0*${ep}(?:\\D|$)`, 'i');
         }
+        const language = languagesOf(res.fields, series.name);
         const files = await getArchiveFiles(identifier);
         if (files === null) {
             complete = false;
@@ -436,7 +440,7 @@ async function collectEpisodeStreams(results, series, season, ep, epName, episod
         }
         const subtitles = files
             .filter((f) => ACCEPTED_SUBTITLES.includes(f.name.slice(-3).toLowerCase()) && (regex.test(f.name) || matchesTitle(f.name)))
-            .map((f) => ({ id: f.name, url: `https://archive.org/download/${identifier}/${f.name}`, lang: 'en' }));
+            .map((f) => ({ id: f.name, url: `https://archive.org/download/${identifier}/${f.name}`, lang: subtitleLanguage(f.name, language.audio) }));
         const videoFiles = files.filter((f) =>
             (regex.test(f.name) || matchesTitle(f.name))
             && ACCEPTED_FILE_TYPES.includes(f.name.slice(-3).toLowerCase())
@@ -475,6 +479,7 @@ async function collectEpisodeStreams(results, series, season, ep, epName, episod
                     name: formatStreamName(res.fields.title || series.name, quality, f),
                     description: [releaseSlug, ...detailLines].join('\n'),
                     subtitles,
+                    language,
                     behaviorHints: {
                         notWebReady: !isWebReady,
                         videoSize: sizeBytes,
@@ -509,7 +514,7 @@ async function indexSiblings(id, series, files, fields) {
             const code = numbers ? `${+numbers[1]}:${+numbers[2]}` : titles.get(title);
             if (episodes.has(code)) codes.add(code);
         }
-        const hint = { fields: {identifier:fields.identifier, title:fields.title} };
+        const hint = { fields: {identifier:fields.identifier, title:fields.title, language:fields.language} };
         const pending = [...codes];
         for (let i = 0; i < pending.length; i += 32) {
             await Promise.all(pending.slice(i,i+32).map(code =>

@@ -2,6 +2,8 @@
 
 Find Archive.org video files for movies and TV episodes by IMDb ID. Stremio plays files directly from Archive.org. Availability, rights and file quality vary by upload.
 
+Each stream starts with its audio language, such as "🔊 German". It comes from the title when that names one ("Spanish Dubbed", "[Hindi]"), otherwise from the language the uploader entered. Streams in the same language stand together, and uploads without a stated language come last.
+
 ## Local installation
 
 Install Node.js 24 and Git. In PowerShell, Terminal or a Linux shell:
